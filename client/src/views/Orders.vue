@@ -74,6 +74,47 @@
           </table>
         </div>
       </div>
+
+      <!-- Submitted Orders — purchase orders created from the Restocking tab. -->
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Submitted Orders ({{ submittedOrders.length }})</h3>
+        </div>
+        <div v-if="submittedOrders.length === 0" class="empty-state">
+          No submitted restock orders yet. Head to the Restocking tab to place one.
+        </div>
+        <div v-else class="table-container">
+          <table class="submitted-table">
+            <thead>
+              <tr>
+                <th>Order ID</th>
+                <th>Item</th>
+                <th>Category</th>
+                <th>Qty</th>
+                <th>Total Cost</th>
+                <th>Lead Time</th>
+                <th>Expected Delivery</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="po in submittedOrders" :key="po.id">
+                <td><strong>{{ po.id }}</strong></td>
+                <td>
+                  <div class="item-name">{{ po.item_name }}</div>
+                  <div class="item-meta">{{ po.item_sku }}</div>
+                </td>
+                <td>{{ po.category || '—' }}</td>
+                <td><strong>{{ po.quantity }}</strong></td>
+                <td><strong>{{ currencySymbol }}{{ (po.total_cost ?? po.quantity * po.unit_cost).toLocaleString() }}</strong></td>
+                <td><span class="badge info">{{ po.lead_time_days }}d</span></td>
+                <td>{{ formatDate(po.expected_delivery_date) }}</td>
+                <td><span class="badge success">{{ po.status }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -95,6 +136,7 @@ export default {
     const loading = ref(true)
     const error = ref(null)
     const orders = ref([])
+    const submittedOrders = ref([])
 
     // Use shared filters
     const {
@@ -109,13 +151,24 @@ export default {
       try {
         loading.value = true
         const filters = getCurrentFilters()
-        const fetchedOrders = await api.getOrders(filters)
+        // Fetch customer orders and submitted restock POs in parallel so the
+        // whole page lands in one render.
+        const [fetchedOrders, fetchedSubmitted] = await Promise.all([
+          api.getOrders(filters),
+          api.getPurchaseOrders({ source: 'restock' }),
+        ])
 
         // Sort orders by order_date (earliest first)
         orders.value = fetchedOrders.sort((a, b) => {
           const dateA = new Date(a.order_date)
           const dateB = new Date(b.order_date)
           return dateA - dateB
+        })
+
+        // Newest submitted POs first — most relevant to the user who just
+        // placed an order from the Restocking tab.
+        submittedOrders.value = [...fetchedSubmitted].sort((a, b) => {
+          return new Date(b.created_date) - new Date(a.created_date)
         })
       } catch (err) {
         error.value = 'Failed to load orders: ' + err.message
@@ -160,6 +213,7 @@ export default {
       loading,
       error,
       orders,
+      submittedOrders,
       getOrdersByStatus,
       getOrderStatusClass,
       formatDate,
@@ -275,5 +329,27 @@ export default {
 .item-meta {
   font-size: 0.813rem;
   color: #64748b;
+}
+
+.submitted-table .item-name {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: #0f172a;
+}
+
+.submitted-table .item-meta {
+  font-size: 0.75rem;
+  color: #94a3b8;
+  font-family: 'SF Mono', Monaco, monospace;
+  margin-top: 2px;
+}
+
+.empty-state {
+  padding: 2rem;
+  text-align: center;
+  color: #64748b;
+  font-size: 0.938rem;
+  background: #f8fafc;
+  border-radius: 8px;
 }
 </style>

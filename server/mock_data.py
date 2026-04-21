@@ -17,6 +17,12 @@ def load_json_file(filename):
     with open(filepath, 'r') as f:
         return json.load(f)
 
+def save_json_file(filename, data):
+    """Persist data back to a JSON file in the data directory."""
+    filepath = os.path.join(DATA_DIR, filename)
+    with open(filepath, 'w') as f:
+        json.dump(data, f, indent=2)
+
 # Load all datasets from JSON files
 inventory_items = load_json_file('inventory.json')
 orders = load_json_file('orders.json')
