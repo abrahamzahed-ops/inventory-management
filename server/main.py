@@ -2,7 +2,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
-from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+from datetime import datetime, timedelta
+from uuid import uuid4
+from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders, save_json_file
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -13,6 +15,17 @@ QUARTER_MAP = {
     'Q3-2025': ['2025-07', '2025-08', '2025-09'],
     'Q4-2025': ['2025-10', '2025-11', '2025-12']
 }
+
+# Supplier lead time (days) by product category. Hardcoded because there is
+# no supplier master-data table; drives ETA on every submitted restock PO.
+LEAD_TIMES = {
+    "Circuit Boards": 14,
+    "Sensors": 7,
+    "Actuators": 10,
+    "Controllers": 21,
+    "Power Supplies": 10,
+}
+DEFAULT_LEAD_TIME_DAYS = 14
 
 def filter_by_month(items: list, month: Optional[str]) -> list:
     """Filter items by month/quarter based on order_date field"""
@@ -89,6 +102,9 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    # Optional so legacy rows without restock metadata still validate.
+    category: Optional[str] = None
+    unit_cost: Optional[float] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -103,21 +119,34 @@ class BacklogItem(BaseModel):
 
 class PurchaseOrder(BaseModel):
     id: str
-    backlog_item_id: str
+    # "backlog" (existing flow) | "restock" (from Restocking tab)
+    source: str = "backlog"
+    backlog_item_id: Optional[str] = None
+    item_sku: Optional[str] = None
+    item_name: Optional[str] = None
+    category: Optional[str] = None
     supplier_name: str
     quantity: int
     unit_cost: float
+    total_cost: Optional[float] = None
+    lead_time_days: Optional[int] = None
     expected_delivery_date: str
     status: str
     created_date: str
     notes: Optional[str] = None
 
 class CreatePurchaseOrderRequest(BaseModel):
-    backlog_item_id: str
+    # Either backlog_item_id (legacy flow) OR item_sku/item_name/category
+    # (restock flow) must be provided. Enforced in the POST handler.
+    backlog_item_id: Optional[str] = None
+    item_sku: Optional[str] = None
+    item_name: Optional[str] = None
+    category: Optional[str] = None
     supplier_name: str
     quantity: int
     unit_cost: float
-    expected_delivery_date: str
+    # Optional: if omitted, server computes from category lead time.
+    expected_delivery_date: Optional[str] = None
     notes: Optional[str] = None
 
 # API endpoints
@@ -303,6 +332,63 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/purchase-orders", response_model=List[PurchaseOrder])
+def list_purchase_orders(source: Optional[str] = None):
+    """List submitted purchase orders. Filter by `source=restock|backlog`."""
+    if source and source != "all":
+        return [po for po in purchase_orders if po.get("source") == source]
+    return purchase_orders
+
+@app.post("/api/purchase-orders", response_model=PurchaseOrder, status_code=201)
+def create_purchase_order(request: CreatePurchaseOrderRequest):
+    """Create a purchase order and persist it to purchase_orders.json."""
+    # Determine source: restock flow carries an item_sku; backlog flow carries
+    # a backlog_item_id. Reject requests that provide neither.
+    if request.item_sku:
+        source = "restock"
+    elif request.backlog_item_id:
+        source = "backlog"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Either item_sku (restock) or backlog_item_id (backlog) is required",
+        )
+
+    # Category drives lead time; fall back to a sensible default if unknown.
+    lead_time_days = LEAD_TIMES.get(request.category, DEFAULT_LEAD_TIME_DAYS)
+
+    now = datetime.now()
+    # Prefer a client-supplied delivery date (e.g. backlog flow), otherwise
+    # derive it from the category-based lead time.
+    expected_delivery = request.expected_delivery_date or (
+        (now + timedelta(days=lead_time_days)).date().isoformat()
+    )
+
+    po = {
+        "id": f"PO-{uuid4().hex[:8].upper()}",
+        "source": source,
+        "backlog_item_id": request.backlog_item_id,
+        "item_sku": request.item_sku,
+        "item_name": request.item_name,
+        "category": request.category,
+        "supplier_name": request.supplier_name,
+        "quantity": request.quantity,
+        "unit_cost": request.unit_cost,
+        "total_cost": round(request.quantity * request.unit_cost, 2),
+        "lead_time_days": lead_time_days,
+        "expected_delivery_date": expected_delivery,
+        "status": "Submitted",
+        "created_date": now.isoformat(timespec="seconds"),
+        "notes": request.notes,
+    }
+
+    # Mutate the in-memory list shared with the rest of the app, then persist
+    # so the record survives a server restart.
+    purchase_orders.append(po)
+    save_json_file("purchase_orders.json", purchase_orders)
+    return po
+
 
 if __name__ == "__main__":
     import uvicorn
